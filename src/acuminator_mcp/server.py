@@ -13,7 +13,6 @@ definitions, which keeps the per-session schema cost low.
 
 from __future__ import annotations
 
-import tempfile
 from pathlib import Path
 from typing import Annotated
 
@@ -21,9 +20,10 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
-from acuminator_mcp import runner, snippet, suppression
+from acuminator_mcp import analysis, snippet, suppression
 from acuminator_mcp.docs import get_diagnostic_docs
-from acuminator_mcp.report import DEFAULT_MAX_DIAGNOSTICS, AnalysisResult, parse_report_file, summarize
+from acuminator_mcp.report import DEFAULT_MAX_DIAGNOSTICS, AnalysisResult, summarize
+from acuminator_mcp.runner import AnalysisOptions
 
 mcp = FastMCP("acuminator-mcp")
 
@@ -95,17 +95,8 @@ def _optional_path(value: str | None, what: str) -> Path | None:
     return path
 
 
-async def _analyze(src: Path, *, max_diagnostics: int, **runner_kwargs) -> AnalysisResult:
-    with tempfile.TemporaryDirectory(prefix="acuminator-mcp-") as tmp:
-        report_path = Path(tmp) / "report.json"
-        _, stderr = await runner.run_analysis(src, output_json=report_path, **runner_kwargs)
-
-        if not report_path.exists():
-            raise RuntimeError(
-                "Acuminator did not produce a JSON report. "
-                f"Runner output:\n{stderr}"
-            )
-        parsed = parse_report_file(report_path)
+async def _analyze(src: Path, options: AnalysisOptions, *, max_diagnostics: int) -> AnalysisResult:
+    parsed = await analysis.run(src, options)
     return summarize(
         parsed.diagnostics,
         code_source=str(src),
@@ -150,9 +141,8 @@ async def analyze_project(
     allowed_apis_path: _AllowedApisPath = None,
     max_diagnostics: _MaxDiagnostics = DEFAULT_MAX_DIAGNOSTICS,
 ) -> AnalysisResult:
-    return await _analyze(
-        _validate_code_source(project_path),
-        max_diagnostics=max_diagnostics,
+    src = _validate_code_source(project_path)
+    options = AnalysisOptions(
         isv_mode=isv_mode,
         enable_px1007=enable_px1007,
         disable_px1099=disable_px1099,
@@ -161,6 +151,7 @@ async def analyze_project(
         banned_apis_path=_optional_path(banned_apis_path, "banned_apis_path"),
         allowed_apis_path=_optional_path(allowed_apis_path, "allowed_apis_path"),
     )
+    return await _analyze(src, options, max_diagnostics=max_diagnostics)
 
 
 @mcp.tool(
@@ -186,14 +177,13 @@ async def generate_suppressions(
 ) -> SuppressionResult:
     src = _validate_code_source(project_path)
     suppression_files, modified = suppression.ensure_suppression_setup(src)
-    result = await _analyze(
-        src,
-        max_diagnostics=max_diagnostics,
+    options = AnalysisOptions(
         isv_mode=isv_mode,
         banned_apis_path=_optional_path(banned_apis_path, "banned_apis_path"),
         allowed_apis_path=_optional_path(allowed_apis_path, "allowed_apis_path"),
         work_mode="report-and-generate",
     )
+    result = await _analyze(src, options, max_diagnostics=max_diagnostics)
     return SuppressionResult(
         **result.model_dump(),
         suppression_files=[str(p) for p in suppression_files],

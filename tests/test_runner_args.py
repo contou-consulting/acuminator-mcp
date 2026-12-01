@@ -1,4 +1,4 @@
-"""Check the command line ``run_analysis`` builds, without invoking the runner."""
+"""Check the runner flags ``AnalysisOptions`` maps to and the command line ``run_analysis`` builds."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from acuminator_mcp import runner
+from acuminator_mcp.runner import AnalysisOptions
 
 
 class _FakeProc:
@@ -22,7 +23,7 @@ def captured_args(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     calls: list[str] = []
 
     async def fake_ensure_runner() -> Path:
-        return Path(r"C:\cache\Acuminator.Runner.NetFramework.exe")
+        return Path("cache") / "Acuminator.Runner.NetFramework.exe"
 
     async def fake_exec(*args, **kwargs) -> _FakeProc:
         calls.extend(args)
@@ -33,23 +34,50 @@ def captured_args(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     return calls
 
 
-async def test_defaults_pass_no_optional_flags(captured_args: list[str]) -> None:
-    await runner.run_analysis(Path(r"D:\p\P.csproj"), output_json=Path(r"D:\t\r.json"))
-    assert captured_args[1] == r"D:\p\P.csproj"
-    for flag in ("--disable-suppression", "--banned-APIs-path", "--allowed-APIs-path", "--work-mode", "--isv-mode"):
-        assert flag not in captured_args
+def test_default_options_map_to_no_flags() -> None:
+    assert AnalysisOptions().to_args() == []
 
 
-async def test_suppression_and_api_list_flags(captured_args: list[str]) -> None:
-    await runner.run_analysis(
-        Path(r"D:\p\P.csproj"),
-        output_json=Path(r"D:\t\r.json"),
+def test_every_option_maps_to_its_flag_in_order() -> None:
+    banned = Path("p") / "banned.txt"
+    allowed = Path("p") / "allowed.txt"
+    options = AnalysisOptions(
+        isv_mode=True,
+        enable_px1007=True,
+        disable_px1099=True,
+        enable_info_diagnostics=True,
         disable_suppression=True,
-        banned_apis_path=Path(r"D:\p\banned.txt"),
-        allowed_apis_path=Path(r"D:\p\allowed.txt"),
+        banned_apis_path=banned,
+        allowed_apis_path=allowed,
         work_mode="report-and-generate",
     )
-    assert "--disable-suppression" in captured_args
-    assert captured_args[captured_args.index("--banned-APIs-path") + 1] == r"D:\p\banned.txt"
-    assert captured_args[captured_args.index("--allowed-APIs-path") + 1] == r"D:\p\allowed.txt"
-    assert captured_args[captured_args.index("--work-mode") + 1] == "report-and-generate"
+    assert options.to_args() == [
+        "--isv-mode",
+        "--enable-PX1007",
+        "--disable-PX1099",
+        "--enable-info-diagnostics",
+        "--disable-suppression",
+        "--banned-APIs-path",
+        str(banned),
+        "--allowed-APIs-path",
+        str(allowed),
+        "--work-mode",
+        "report-and-generate",
+    ]
+
+
+async def test_run_analysis_appends_option_flags_after_fixed_args(captured_args: list[str]) -> None:
+    project = Path("p") / "P.csproj"
+    options = AnalysisOptions(isv_mode=True, disable_suppression=True, work_mode="report-and-generate")
+
+    await runner.run_analysis(project, output_json=Path("t") / "r.json", options=options)
+
+    assert captured_args[1] == str(project)
+    fixed_end = captured_args.index("--output-absolute-paths-for-errors") + 1
+    assert captured_args[fixed_end:] == options.to_args()
+
+
+async def test_run_analysis_without_options_passes_no_option_flags(captured_args: list[str]) -> None:
+    await runner.run_analysis(Path("p") / "P.csproj", output_json=Path("t") / "r.json")
+
+    assert captured_args[-1] == "--output-absolute-paths-for-errors"

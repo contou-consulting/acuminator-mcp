@@ -30,14 +30,16 @@ from __future__ import annotations
 
 import contextlib
 import os
-import tempfile
 import uuid
 from collections import deque
+from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
 
-from acuminator_mcp import runner
+from acuminator_mcp import analysis
 from acuminator_mcp.config import reference_project_path
-from acuminator_mcp.report import DEFAULT_MAX_DIAGNOSTICS, AnalysisResult, Diagnostic, parse_report_file, summarize
+from acuminator_mcp.report import DEFAULT_MAX_DIAGNOSTICS, AnalysisResult, Diagnostic, summarize
+from acuminator_mcp.runner import AnalysisOptions
 
 
 class SnippetError(RuntimeError):
@@ -156,6 +158,47 @@ def _wrap_snippet(code: str) -> tuple[str, int]:
     return wrapped, 1 + prelude.count("\n")
 
 
+@dataclass(frozen=True)
+class PlantedSnippet:
+    """A snippet written into a project directory by :func:`planted`."""
+
+    path: Path
+    _prelude_lines: int
+
+    def claim(self, diagnostics: list[Diagnostic]) -> list[Diagnostic]:
+        """Keep only the diagnostics on the planted file, reported as
+        ``file="snippet"`` with lines relative to the caller's input."""
+        abs_path = os.path.normcase(str(self.path.resolve()))
+        name_lower = self.path.name.lower()
+
+        def _targets_snippet(d: Diagnostic) -> bool:
+            if not d.file:
+                return False
+            if d.file.replace("\\", "/").lower().endswith(name_lower):
+                return True
+            return os.path.normcase(d.file) == abs_path
+
+        return [
+            d.model_copy(update={"file": "snippet", "line": d.line - self._prelude_lines if d.line else None})
+            for d in diagnostics
+            if _targets_snippet(d)
+        ]
+
+
+@contextlib.contextmanager
+def planted(code: str, project_dir: Path) -> Iterator[PlantedSnippet]:
+    """Write ``code`` (wrapped into a compilable unit if needed) as a temp
+    ``AcuminatorMcpSnippet_<hex>.cs`` in ``project_dir``; remove it on exit."""
+    path = project_dir / f"AcuminatorMcpSnippet_{uuid.uuid4().hex[:12]}.cs"
+    file_text, prelude_lines = _wrap_snippet(code)
+    path.write_text(file_text, encoding="utf-8")
+    try:
+        yield PlantedSnippet(path, prelude_lines)
+    finally:
+        with contextlib.suppress(OSError):
+            path.unlink(missing_ok=True)
+
+
 async def analyze_snippet(
     code: str,
     *,
@@ -169,50 +212,10 @@ async def analyze_snippet(
     Acuminator reported against the planted snippet file.
     """
     ref_project = _resolve_reference(reference_project_path)
-    project_dir = ref_project.parent
-
-    snippet_name = f"AcuminatorMcpSnippet_{uuid.uuid4().hex[:12]}.cs"
-    snippet_path = project_dir / snippet_name
-    file_text, prelude_lines = _wrap_snippet(code)
-    snippet_path.write_text(file_text, encoding="utf-8")
-
-    try:
-        with tempfile.TemporaryDirectory(prefix="acuminator-mcp-") as tmp:
-            report_path = Path(tmp) / "report.json"
-            _, stderr = await runner.run_analysis(
-                ref_project,
-                output_json=report_path,
-                isv_mode=isv_mode,
-            )
-            if not report_path.exists():
-                raise SnippetError(
-                    "Acuminator runner did not produce a JSON report for the snippet. "
-                    f"Runner output:\n{stderr}"
-                )
-            full = parse_report_file(report_path)
-    finally:
-        with contextlib.suppress(OSError):
-            snippet_path.unlink(missing_ok=True)
-
-    snippet_abs = str(snippet_path.resolve())
-    snippet_name_lower = snippet_name.lower()
-
-    def _targets_snippet(d: Diagnostic) -> bool:
-        if not d.file:
-            return False
-        f = d.file.replace("\\", "/").lower()
-        if f.endswith(snippet_name_lower):
-            return True
-        return os.path.normcase(d.file) == os.path.normcase(snippet_abs)
-
-    # Report locations as ``snippet:line:col`` with lines relative to the caller's input.
-    snippet_diagnostics = [
-        d.model_copy(update={"file": "snippet", "line": d.line - prelude_lines if d.line else None})
-        for d in full.diagnostics
-        if _targets_snippet(d)
-    ]
+    with planted(code, ref_project.parent) as snippet:
+        full = await analysis.run(ref_project, AnalysisOptions(isv_mode=isv_mode))
     return summarize(
-        snippet_diagnostics,
+        snippet.claim(full.diagnostics),
         code_source=f"snippet (ref: {ref_project})",
         base_dir=None,
         max_diagnostics=max_diagnostics,

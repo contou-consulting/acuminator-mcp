@@ -8,9 +8,8 @@ from __future__ import annotations
 
 import re
 
-import httpx
-
-from acuminator_mcp.config import DOCS_CACHE, DOCS_RAW_URL
+from acuminator_mcp.config import DOCS_RAW_URL, cache_root
+from acuminator_mcp.download import DownloadError, fetch_cached
 
 _CODE_PATTERN = re.compile(r"^PX\d{4}$")
 _SECTION_PATTERN = re.compile(r"^## (.+?)\s*$", re.MULTILINE)
@@ -60,26 +59,19 @@ async def get_diagnostic_docs(code: str, *, use_cache: bool = True, full: bool =
 
 async def _fetch_docs(code: str, *, use_cache: bool) -> str:
     normalized = _normalize_code(code)
-    DOCS_CACHE.mkdir(parents=True, exist_ok=True)
-    cache_path = DOCS_CACHE / f"{normalized}.md"
-
-    if use_cache and cache_path.is_file():
-        return cache_path.read_text(encoding="utf-8")
-
+    cache_path = cache_root() / "docs" / f"{normalized}.md"
     url = DOCS_RAW_URL.format(code=normalized)
-    async with httpx.AsyncClient(follow_redirects=True, timeout=30.0) as client:
-        resp = await client.get(url)
 
-    if resp.status_code == 404:
+    try:
+        await fetch_cached(url, cache_path, timeout=30.0, use_cache=use_cache)
+    except DownloadError as e:
+        if e.not_found:
+            raise DocsError(
+                f"No documentation found for {normalized} at {url}. "
+                "The diagnostic may not be publicly documented."
+            ) from e
         raise DocsError(
-            f"No documentation found for {normalized} at {url}. "
-            "The diagnostic may not be publicly documented."
-        )
-    if resp.status_code != 200:
-        raise DocsError(
-            f"Failed to fetch docs for {normalized} (HTTP {resp.status_code}) from {url}."
-        )
+            f"Failed to fetch docs for {normalized} (HTTP {e.status_code}) from {url}."
+        ) from e
 
-    markdown = resp.text
-    cache_path.write_text(markdown, encoding="utf-8")
-    return markdown
+    return cache_path.read_text(encoding="utf-8")

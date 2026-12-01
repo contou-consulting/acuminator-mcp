@@ -5,8 +5,6 @@ from pathlib import Path
 
 DEFAULT_RUNNER_VERSION = "4.0.1"
 
-RUNNER_VERSION = os.environ.get("ACUMINATOR_MCP_RUNNER_VERSION", DEFAULT_RUNNER_VERSION)
-
 RUNNER_RELEASE_URL = (
     "https://github.com/Acumatica/Acuminator/releases/download/"
     "v{version}/Acuminator.Runner.NetFramework.zip"
@@ -19,7 +17,17 @@ DOCS_RAW_URL = (
 )
 
 
-def _default_cache_root() -> Path:
+def runner_version() -> str:
+    """Return the runner release to use, read from the environment on each call."""
+    return os.environ.get("ACUMINATOR_MCP_RUNNER_VERSION", DEFAULT_RUNNER_VERSION)
+
+
+def cache_root() -> Path:
+    """Return the cache root, read from the environment on each call.
+
+    ``ACUMINATOR_MCP_CACHE`` wins, then ``%LOCALAPPDATA%\\acuminator-mcp``,
+    then ``~/.cache/acuminator-mcp``.
+    """
     override = os.environ.get("ACUMINATOR_MCP_CACHE")
     if override:
         return Path(override)
@@ -27,11 +35,6 @@ def _default_cache_root() -> Path:
     if local_appdata:
         return Path(local_appdata) / "acuminator-mcp"
     return Path.home() / ".cache" / "acuminator-mcp"
-
-
-CACHE_ROOT = _default_cache_root()
-RUNNER_CACHE = CACHE_ROOT / "runner"
-DOCS_CACHE = CACHE_ROOT / "docs"
 
 
 def reference_project_path() -> Path | None:
