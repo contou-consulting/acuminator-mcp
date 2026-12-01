@@ -44,3 +44,15 @@ def reference_project_path() -> Path | None:
     """
     value = os.environ.get("ACUMINATOR_MCP_REFERENCE_PROJECT")
     return Path(value) if value else None
+
+
+def banned_apis_path() -> Path | None:
+    """Custom banned-APIs file for PX1099 (``ACUMINATOR_MCP_BANNED_APIS``), if set."""
+    value = os.environ.get("ACUMINATOR_MCP_BANNED_APIS")
+    return Path(value) if value else None
+
+
+def allowed_apis_path() -> Path | None:
+    """Custom allowed-APIs file for PX1099 (``ACUMINATOR_MCP_ALLOWED_APIS``), if set."""
+    value = os.environ.get("ACUMINATOR_MCP_ALLOWED_APIS")
+    return Path(value) if value else None

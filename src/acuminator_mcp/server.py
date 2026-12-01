@@ -6,23 +6,32 @@ Tools:
   * ``generate_suppressions`` — analyze and write ``<Project>.acuminator`` suppression files.
   * ``get_diagnostic_docs`` — fetch markdown docs for a PXNNNN diagnostic code.
 
-All tools are declared with ``structured_output=False``: results go back as a
-single JSON text block and no ``outputSchema`` is attached to the tool
-definitions, which keeps the per-session schema cost low.
+All tools are declared with ``structured_output=False`` and return a string:
+analysis results go back as compact JSON (:func:`report.to_json`) and no
+``outputSchema`` is attached to the tool definitions, which keeps both the
+per-session schema cost and the per-call result cost low.
 """
 
 from __future__ import annotations
 
+import contextlib
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any, Literal
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import Context, FastMCP
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
-from acuminator_mcp import analysis, snippet, suppression
+from acuminator_mcp import analysis, runner, snippet, suppression
+from acuminator_mcp.config import allowed_apis_path, banned_apis_path, runner_version
 from acuminator_mcp.docs import get_diagnostic_docs
-from acuminator_mcp.report import DEFAULT_MAX_DIAGNOSTICS, AnalysisResult, summarize
+from acuminator_mcp.report import (
+    DEFAULT_MAX_DIAGNOSTICS,
+    AnalysisResult,
+    filter_by_files,
+    summarize,
+    to_json,
+)
 from acuminator_mcp.runner import AnalysisOptions
 
 mcp = FastMCP("acuminator-mcp")
@@ -43,36 +52,36 @@ _WRITING_ANNOTATIONS = ToolAnnotations(
 )
 
 _RESULT_SHAPE = (
-    "Returns counts_by_code plus groups of {code, message, locations}, where each "
-    "location is 'relative/path.cs:line:col'. groups is capped at max_diagnostics "
-    "locations (truncated=true when cut); counts_by_code is always complete."
+    "Returns JSON {status: clean|issues, total_diagnostics, counts_by_code, "
+    "groups: [{code, message, locations: ['path:line:col'], more}]}; truncated, "
+    "outside_filter and warnings appear only when they apply."
 )
 
+_ProjectPath = Annotated[str, Field(description="Absolute path to a .csproj or .sln file.")]
 _MaxDiagnostics = Annotated[
     int,
-    Field(
-        default=DEFAULT_MAX_DIAGNOSTICS,
-        ge=0,
-        description="Maximum number of locations to return across all groups.",
-    ),
+    Field(default=DEFAULT_MAX_DIAGNOSTICS, ge=0, description="Cap on locations returned across all groups."),
 ]
 _IsvMode = Annotated[
     bool,
     Field(default=False, description="ISV mode: stricter analysis, some warnings become errors."),
 ]
-_BannedApisPath = Annotated[
-    str | None,
-    Field(default=None, description="Path to a custom banned-APIs file for PX1099 (see PX1099 docs for the format)."),
-]
-_AllowedApisPath = Annotated[
-    str | None,
-    Field(default=None, description="Path to a custom allowed-APIs file for PX1099."),
+
+
+Switch = Literal["enable_px1007", "disable_px1099", "info_diagnostics"]
+_Switches = Annotated[
+    list[Switch] | None,
+    Field(
+        default=None,
+        description="Rarely needed: enable_px1007 requires XML docs on DACs/DAC fields; "
+        "disable_px1099 turns off banned-API checks; info_diagnostics adds Info severity.",
+    ),
 ]
 
 
 class SuppressionResult(AnalysisResult):
     suppression_files: list[str]
-    project_files_modified: list[str]
+    project_files_modified: list[str] = Field(default_factory=list)
 
 
 def _validate_code_source(project_path: str) -> Path:
@@ -86,118 +95,145 @@ def _validate_code_source(project_path: str) -> Path:
     return src
 
 
-def _optional_path(value: str | None, what: str) -> Path | None:
-    if value is None:
-        return None
-    path = Path(value)
-    if not path.is_file():
-        raise FileNotFoundError(f"{what} does not exist: {path}")
+def _existing_file(path: Path | None, env_var: str) -> Path | None:
+    if path is not None and not path.is_file():
+        raise FileNotFoundError(f"{env_var} names a file that does not exist: {path}")
     return path
 
 
-async def _analyze(src: Path, options: AnalysisOptions, *, max_diagnostics: int) -> AnalysisResult:
+def _options(
+    isv_mode: bool,
+    switches: list[Switch] | None,
+    *,
+    disable_suppression: bool = False,
+    work_mode: str = "report-errors",
+) -> AnalysisOptions:
+    on = set(switches or ())
+    return AnalysisOptions(
+        isv_mode=isv_mode,
+        enable_px1007="enable_px1007" in on,
+        disable_px1099="disable_px1099" in on,
+        enable_info_diagnostics="info_diagnostics" in on,
+        disable_suppression=disable_suppression,
+        banned_apis_path=_existing_file(banned_apis_path(), "ACUMINATOR_MCP_BANNED_APIS"),
+        allowed_apis_path=_existing_file(allowed_apis_path(), "ACUMINATOR_MCP_ALLOWED_APIS"),
+        work_mode=work_mode,
+    )
+
+
+async def _announce(ctx: Context | None, target: str) -> None:
+    """Tell the client why the call is slow: first-use download, then compilation."""
+    if ctx is None:
+        return
+    messages = []
+    if not runner.is_runner_cached():
+        messages.append(f"Downloading the Acuminator runner v{runner_version()} (first use only).")
+    messages.append(f"Running Acuminator on {target}; it compiles the project, so expect 10 s or more.")
+    # A Context outside a live request (a direct mcp.call_tool) raises ValueError.
+    with contextlib.suppress(ValueError):
+        for message in messages:
+            await ctx.info(message)
+            await ctx.report_progress(0, message=message)
+
+
+async def _analyze(
+    src: Path,
+    options: AnalysisOptions,
+    *,
+    max_diagnostics: int,
+    files: list[str] | None = None,
+) -> AnalysisResult:
     parsed = await analysis.run(src, options)
+    diagnostics, outside = (
+        filter_by_files(parsed.diagnostics, files, src.parent) if files else (parsed.diagnostics, 0)
+    )
     return summarize(
-        parsed.diagnostics,
-        code_source=str(src),
+        diagnostics,
+        code_source=src.name,
         base_dir=src.parent,
-        total_diagnostics=parsed.total_diagnostics,
         max_diagnostics=max_diagnostics,
+        outside_filter=outside,
+        warnings=parsed.warnings,
     )
 
 
 @mcp.tool(
     description=(
-        "Run Acuminator static analysis against an Acumatica .csproj or .sln. "
-        + _RESULT_SHAPE
-        + " Requires Windows + .NET Framework 4.8; the runner is downloaded on first use."
+        "Run Acuminator static analysis on an Acumatica .csproj or .sln. Pass files to "
+        "report only the files you changed. " + _RESULT_SHAPE + " Paths are relative to "
+        "the project/solution folder; each group lists up to 10 locations, more counts the rest."
     ),
     annotations=_STANDARD_ANNOTATIONS,
     structured_output=False,
 )
 async def analyze_project(
-    project_path: Annotated[str, Field(description="Absolute path to a .csproj or .sln file.")],
+    project_path: _ProjectPath,
+    files: Annotated[
+        list[str] | None,
+        Field(
+            default=None,
+            description="Only report these files: paths or globs relative to the project folder "
+            "(or absolute); a folder matches everything under it.",
+        ),
+    ] = None,
     isv_mode: _IsvMode = False,
-    enable_px1007: Annotated[
-        bool,
-        Field(default=False, description="Enable PX1007 (XML docs on DACs / DAC fields)."),
-    ] = False,
-    disable_px1099: Annotated[
-        bool,
-        Field(default=False, description="Disable PX1099 (banned APIs)."),
-    ] = False,
-    enable_info_diagnostics: Annotated[
-        bool,
-        Field(default=False, description="Include informational-severity diagnostics."),
-    ] = False,
     disable_suppression: Annotated[
         bool,
-        Field(
-            default=False,
-            description="Also report diagnostics suppressed via <Project>.acuminator files or Acuminator comments.",
-        ),
+        Field(default=False, description="Also report diagnostics hidden by .acuminator files or suppression comments."),
     ] = False,
-    banned_apis_path: _BannedApisPath = None,
-    allowed_apis_path: _AllowedApisPath = None,
     max_diagnostics: _MaxDiagnostics = DEFAULT_MAX_DIAGNOSTICS,
-) -> AnalysisResult:
+    switches: _Switches = None,
+    ctx: Context | None = None,
+) -> str:
     src = _validate_code_source(project_path)
-    options = AnalysisOptions(
-        isv_mode=isv_mode,
-        enable_px1007=enable_px1007,
-        disable_px1099=disable_px1099,
-        enable_info_diagnostics=enable_info_diagnostics,
-        disable_suppression=disable_suppression,
-        banned_apis_path=_optional_path(banned_apis_path, "banned_apis_path"),
-        allowed_apis_path=_optional_path(allowed_apis_path, "allowed_apis_path"),
-    )
-    return await _analyze(src, options, max_diagnostics=max_diagnostics)
+    options = _options(isv_mode, switches, disable_suppression=disable_suppression)
+    await _announce(ctx, src.name)
+    return to_json(await _analyze(src, options, max_diagnostics=max_diagnostics, files=files))
 
 
 @mcp.tool(
     description=(
-        "WRITES FILES. Run Acuminator and record every diagnostic it finds in "
-        "<Project>.acuminator suppression files next to each analyzed project, so later "
-        "analyze_project runs report only new issues. Use to baseline a legacy project; "
-        "existing suppression files are extended, not replaced. When a project has no "
-        "suppression file yet, an empty one is created and an <AdditionalFiles> item is "
-        "added to its .csproj (the runner requires both). "
-        + _RESULT_SHAPE
-        + " suppression_files and project_files_modified list what was written."
+        "WRITES FILES. Record every current Acuminator diagnostic in <Project>.acuminator "
+        "suppression files (created, or extended, next to each project; a missing "
+        "<AdditionalFiles> item is added to the .csproj) so later analyze_project runs "
+        "report only new issues. Use to baseline a legacy project. Returns status, "
+        "total_diagnostics, counts_by_code (what was suppressed), suppression_files and "
+        "project_files_modified; set max_diagnostics to also list locations."
     ),
     annotations=_WRITING_ANNOTATIONS,
     structured_output=False,
 )
 async def generate_suppressions(
-    project_path: Annotated[str, Field(description="Absolute path to a .csproj or .sln file.")],
+    project_path: _ProjectPath,
     isv_mode: _IsvMode = False,
-    banned_apis_path: _BannedApisPath = None,
-    allowed_apis_path: _AllowedApisPath = None,
-    max_diagnostics: _MaxDiagnostics = DEFAULT_MAX_DIAGNOSTICS,
-) -> SuppressionResult:
+    max_diagnostics: Annotated[
+        int,
+        Field(default=0, ge=0, description="Locations to list; 0 returns counts only."),
+    ] = 0,
+    switches: _Switches = None,
+    ctx: Context | None = None,
+) -> str:
     src = _validate_code_source(project_path)
+    options = _options(isv_mode, switches, work_mode="report-and-generate")
     suppression_files, modified = suppression.ensure_suppression_setup(src)
-    options = AnalysisOptions(
-        isv_mode=isv_mode,
-        banned_apis_path=_optional_path(banned_apis_path, "banned_apis_path"),
-        allowed_apis_path=_optional_path(allowed_apis_path, "allowed_apis_path"),
-        work_mode="report-and-generate",
-    )
+    await _announce(ctx, src.name)
     result = await _analyze(src, options, max_diagnostics=max_diagnostics)
-    return SuppressionResult(
-        **result.model_dump(),
-        suppression_files=[str(p) for p in suppression_files],
-        project_files_modified=[str(p) for p in modified],
+    return to_json(
+        SuppressionResult(
+            **result.model_dump(),
+            suppression_files=[str(p) for p in suppression_files],
+            project_files_modified=[str(p) for p in modified],
+        )
     )
 
 
 @mcp.tool(
     description=(
-        "Analyze a raw C# snippet using an existing Acumatica reference project for its "
-        "type environment. The reference project is auto-discovered from the server's "
-        "working directory (first .csproj found walking up, then scanning down); pass "
-        "reference_project_path or set ACUMINATOR_MCP_REFERENCE_PROJECT to override. "
-        "Only diagnostics reported against the snippet are returned. " + _RESULT_SHAPE
+        "Run Acuminator on a raw C# snippet, compiled inside an Acumatica reference project "
+        "so PX types resolve (auto-discovered from the server's working directory unless "
+        "reference_project_path or ACUMINATOR_MCP_REFERENCE_PROJECT is set). Locations are "
+        "'snippet:line:col' against the code sent. Compiler errors are NOT reported: code "
+        "that does not compile can come back clean. " + _RESULT_SHAPE
     ),
     annotations=_STANDARD_ANNOTATIONS,
     structured_output=False,
@@ -205,26 +241,24 @@ async def generate_suppressions(
 async def analyze_snippet(
     code: Annotated[
         str,
-        Field(description="The C# code snippet to analyze. May include using/namespace, or just types."),
+        Field(description="C# code; a bare class is enough (PX.Data/PX.Objects usings and a namespace are added)."),
     ],
     reference_project_path: Annotated[
         str | None,
-        Field(
-            default=None,
-            description="Optional absolute path to the reference .csproj.",
-        ),
+        Field(default=None, description="Absolute path to the reference .csproj."),
     ] = None,
-    isv_mode: Annotated[
-        bool,
-        Field(default=False, description="Enable Acuminator ISV mode."),
-    ] = False,
+    isv_mode: _IsvMode = False,
     max_diagnostics: _MaxDiagnostics = DEFAULT_MAX_DIAGNOSTICS,
-) -> AnalysisResult:
-    return await snippet.analyze_snippet(
-        code,
-        reference_project_path=reference_project_path,
-        isv_mode=isv_mode,
-        max_diagnostics=max_diagnostics,
+    ctx: Context | None = None,
+) -> str:
+    await _announce(ctx, "the reference project")
+    return to_json(
+        await snippet.analyze_snippet(
+            code,
+            reference_project_path=reference_project_path,
+            isv_mode=isv_mode,
+            max_diagnostics=max_diagnostics,
+        )
     )
 
 
@@ -232,8 +266,8 @@ async def analyze_snippet(
     name="get_diagnostic_docs",
     description=(
         "Fetch the official Acuminator documentation (markdown) for a diagnostic code "
-        "like PX1014. The analysis results already carry each diagnostic's message; call "
-        "this only when the message alone is not enough to understand or fix the issue."
+        "like PX1014. Analysis results already carry each diagnostic's message; call "
+        "this only when the message is not enough to fix the issue."
     ),
     annotations=_STANDARD_ANNOTATIONS,
     structured_output=False,
@@ -244,11 +278,29 @@ async def get_diagnostic_docs_tool(
         bool,
         Field(
             default=False,
-            description="Return the whole document. By default the incorrect-code example and related-articles sections are omitted.",
+            description="Return the whole document, including the incorrect-code example and related articles.",
         ),
     ] = False,
 ) -> str:
     return await get_diagnostic_docs(code, full=full)
+
+
+def _strip_titles(schema: Any) -> None:
+    """Drop pydantic's auto-generated ``title`` on every schema node: it only
+    restates the property name and is sent to the model each session. A
+    property *named* title maps to a dict, not a str, so it is kept."""
+    if isinstance(schema, dict):
+        if isinstance(schema.get("title"), str):
+            del schema["title"]
+        for value in schema.values():
+            _strip_titles(value)
+    elif isinstance(schema, list):
+        for item in schema:
+            _strip_titles(item)
+
+
+for _tool in mcp._tool_manager.list_tools():
+    _strip_titles(_tool.parameters)
 
 
 def main() -> None:

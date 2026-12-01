@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from acuminator_mcp.report import Diagnostic, parse_report, summarize
+from acuminator_mcp.report import Diagnostic, filter_by_files, parse_report, runner_warnings, summarize, to_json
 
 
 def _report(project_name: str, tree: dict) -> dict:
@@ -225,6 +225,66 @@ def test_summarize_caps_locations_but_keeps_full_counts() -> None:
     assert result.counts_by_code == {"PX1014": 5, "PX1030": 1}
     assert len(result.groups) == 1
     assert result.groups[0].locations == ["F0.cs:0:5", "F1.cs:1:5", "F2.cs:2:5"]
+
+
+def test_summarize_caps_each_group_so_rare_codes_still_show() -> None:
+    diags = [_diag("PX1014", "m", rf"D:\src\F{i}.cs", i) for i in range(50)]
+    diags.append(_diag("PX1030", "other", r"D:\src\G.cs", 1))
+    result = summarize(diags, code_source="x.csproj", base_dir=Path(r"D:\src"), max_per_group=10)
+
+    assert result.truncated is True
+    assert [(g.code, len(g.locations), g.more) for g in result.groups] == [("PX1014", 10, 40), ("PX1030", 1, 0)]
+
+
+def test_summarize_status_and_compact_json() -> None:
+    clean = summarize([], code_source="x.csproj", base_dir=None)
+    assert to_json(clean) == '{"code_source":"x.csproj","status":"clean","total_diagnostics":0}'
+
+    issues = summarize([_diag("PX1014", "m", r"D:\src\F.cs", 1)], code_source="x.csproj", base_dir=Path(r"D:\src"))
+    assert json.loads(to_json(issues))["groups"] == [{"code": "PX1014", "message": "m", "locations": ["F.cs:1:5"]}]
+
+
+def test_filter_by_files_accepts_relative_absolute_glob_and_folder() -> None:
+    base = Path(r"D:\src\MyExt")
+    diags = [
+        _diag("PX1", "m", r"D:\src\MyExt\DAC\A.cs", 1),
+        _diag("PX2", "m", r"D:\src\MyExt\DAC\B.cs", 1),
+        _diag("PX3", "m", r"D:\src\MyExt\Graph\G.cs", 1),
+        Diagnostic(code="PX4", message="no file"),
+    ]
+
+    def codes(files: list[str]) -> tuple[list[str], int]:
+        kept, dropped = filter_by_files(diags, files, base)
+        return [d.code for d in kept], dropped
+
+    assert codes(["DAC/A.cs"]) == (["PX1"], 3)
+    assert codes([r"dac\b.CS"]) == (["PX2"], 3)
+    assert codes([r"D:\src\MyExt\Graph\G.cs"]) == (["PX3"], 3)
+    assert codes(["DAC"]) == (["PX1", "PX2"], 2)
+    assert codes(["**/*.cs"]) == (["PX1", "PX2", "PX3"], 1)
+    assert codes(["Graph/*.cs", "DAC/A.cs"]) == (["PX1", "PX3"], 2)
+
+
+def test_runner_warnings_keeps_warn_and_error_lines_deduplicated_and_capped() -> None:
+    lines = ["[10:00:00 INF] loading", "[10:00:01 WRN] same", "[10:00:02 WRN] same", "[10:00:03 ERR] broke"]
+    lines += [f"[10:00:04 WRN] w{i}" for i in range(10)]
+    lines += ["   at Some.Stack.Frame()"]
+
+    warnings = runner_warnings("\n".join(lines))
+
+    assert warnings[:3] == ["same", "broke", "w0"]
+    assert len(warnings) == 6
+    assert warnings[-1] == "(+7 more runner warnings)"
+
+
+def test_runner_warnings_drops_the_runners_routine_result_summary() -> None:
+    """Captured from a real 4.0.1 run on a project with findings."""
+    output = (
+        "[14:02:11 ERR] LS.JanMarini - Errors Count: 90\n"
+        "[14:02:11 ERR] Total Errors Count: 90\n"
+        '[14:02:11 ERR] The validation has been finished. "D:\\x\\LS.JanMarini.csproj" has failed the validation.\n'
+    )
+    assert runner_warnings(output) == []
 
 
 def test_summarize_keeps_absolute_path_when_not_relative_to_base() -> None:

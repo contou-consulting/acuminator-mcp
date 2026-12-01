@@ -159,20 +159,18 @@ Run Acuminator against an Acumatica `.csproj` or `.sln`.
 | Parameter | Type | Default | Description |
 |---|---|---|---|
 | `project_path` | `string` | — | Absolute path to the `.csproj` or `.sln`. |
+| `files` | `string[]` | — | Only report these files: paths or globs relative to the project folder (or absolute). A folder name matches everything under it. Matching is case-insensitive. |
 | `isv_mode` | `bool` | `false` | Stricter analysis; promotes some warnings to errors. |
-| `enable_px1007` | `bool` | `false` | Require XML docs on DACs/DAC fields. |
-| `disable_px1099` | `bool` | `false` | Disable the banned-APIs diagnostic. |
-| `enable_info_diagnostics` | `bool` | `false` | Include `Info`-severity diagnostics. |
 | `disable_suppression` | `bool` | `false` | Also report diagnostics hidden by `<Project>.acuminator` files or `// Acuminator disable once …` comments. |
-| `banned_apis_path` | `string` | — | Custom banned-APIs file for PX1099 (format in the [PX1099 docs](https://github.com/Acumatica/Acuminator/blob/master/docs/diagnostics/PX1099.md)). |
-| `allowed_apis_path` | `string` | — | Custom allowed-APIs file for PX1099. |
 | `max_diagnostics` | `int` | `200` | Cap on the number of locations returned across all groups. |
+| `switches` | `string[]` | — | Any of `enable_px1007` (require XML docs on DACs/DAC fields), `disable_px1099` (turn off banned-API checks), `info_diagnostics` (include `Info` severity). |
 
-Returns `AnalysisResult`:
+Returns compact JSON (no indentation; fields at their default are left out):
 
 ```json
 {
-  "code_source": "C:\\src\\MyExt\\MyExt.csproj",
+  "code_source": "MyExt.csproj",
+  "status": "issues",
   "total_diagnostics": 3,
   "counts_by_code": { "PX1014": 2, "PX1069": 1 },
   "groups": [
@@ -186,17 +184,31 @@ Returns `AnalysisResult`:
       "message": "\"CTCWidget\" DAC must declare the mandatory \"tstamp\", \"CreatedByID\", \"LastModifiedDateTime\" DAC fields",
       "locations": ["DAC/CTCWidget.cs:8:18"]
     }
-  ],
-  "truncated": false
+  ]
 }
 ```
 
+A clean run is just `{"code_source":"MyExt.csproj","status":"clean","total_diagnostics":0}`.
+
 The shape is built for small context footprints: hits are grouped by
 `(code, message)` so each message appears once, paths are relative to the
-analyzed `.csproj`/`.sln` directory, and `line:col` are 1-based. `groups` stops
-after `max_diagnostics` locations (largest groups first) and `truncated` flips
-to `true`; `counts_by_code` is always complete. The message is usually enough
-to act on — reach for `get_diagnostic_docs` only when it isn't.
+analyzed `.csproj`/`.sln` directory, and `line:col` are 1-based. Each group
+lists at most 10 locations (`more` counts the rest) so one noisy code can't
+crowd out the others, and all groups together stop at `max_diagnostics`;
+either cut sets `truncated`. `counts_by_code` always covers every diagnostic
+in scope. Optional fields:
+
+- `outside_filter`: diagnostics dropped by `files`.
+- `warnings`: the runner's own WRN/ERR log lines (for example an MSBuild
+  project or reference that failed to load), at most five. A run with warnings
+  may be incomplete.
+
+The message is usually enough to act on — reach for `get_diagnostic_docs` only
+when it isn't.
+
+Progress messages ("Downloading the Acuminator runner…", "Running Acuminator
+on…") go to the client as MCP log and progress notifications while the
+analysis runs.
 
 #### `analyze_snippet`
 
@@ -226,8 +238,10 @@ submit just a DAC or graph class without boilerplate. Locations come back as
 injected prelude is subtracted). Pass a snippet that starts with `using` or
 `namespace` yourself if you need usings the default doesn't include.
 
-Returns only diagnostics that target the snippet, in the same `AnalysisResult`
-shape as `analyze_project`. The server writes a temp
+Returns only diagnostics that target the snippet, in the same shape as
+`analyze_project`. Acuminator runs its analyzers only and does not report
+compiler errors, so a snippet that doesn't compile can come back `clean`. The
+server writes a temp
 `.cs` file into the project's directory, runs the analyzer, and deletes the
 file. Consider adding `AcuminatorMcpSnippet_*.cs` to your `.gitignore` in case
 a crash ever orphans one.
@@ -250,15 +264,16 @@ project that has neither the tool creates the empty file and appends
 ```
 
 to the `.csproj` (for a `.sln`, every project it lists). Returns the same
-`AnalysisResult` shape plus `suppression_files` and `project_files_modified`.
+shape plus `suppression_files` and `project_files_modified`, but without
+`groups` by default: `counts_by_code` already says what was suppressed.
 Review and commit those files.
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
 | `project_path` | `string` | — | Absolute path to the `.csproj` or `.sln`. |
 | `isv_mode` | `bool` | `false` | Baseline with ISV-mode severities. |
-| `banned_apis_path` / `allowed_apis_path` | `string` | — | As for `analyze_project`. |
-| `max_diagnostics` | `int` | `200` | Cap on the locations returned (the suppression file is always complete). |
+| `max_diagnostics` | `int` | `0` | Locations to list; `0` returns counts only (the suppression file is always complete). |
+| `switches` | `string[]` | — | As for `analyze_project`. |
 
 The runner matches the suppression file by **project name**: `CCIS.Acu.csproj`
 reads `CCIS.Acu.acuminator`. A file left behind by a renamed project is silently
@@ -281,6 +296,8 @@ and caches to disk.
 | Variable | Purpose |
 |---|---|
 | `ACUMINATOR_MCP_REFERENCE_PROJECT` | Default reference project for `analyze_snippet`. |
+| `ACUMINATOR_MCP_BANNED_APIS` | Custom banned-APIs file for PX1099 (format in the [PX1099 docs](https://github.com/Acumatica/Acuminator/blob/master/docs/diagnostics/PX1099.md)). Replaces the old `banned_apis_path` tool argument. |
+| `ACUMINATOR_MCP_ALLOWED_APIS` | Custom allowed-APIs file for PX1099. Replaces the old `allowed_apis_path` tool argument. |
 | `ACUMINATOR_MCP_RUNNER_VERSION` | Pin a different runner release (default: `4.0.1`). |
 | `ACUMINATOR_MCP_CACHE` | Override the on-disk cache root. |
 

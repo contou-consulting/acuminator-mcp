@@ -26,19 +26,29 @@ once and never for a repeated absolute path prefix.
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 _LOCATION_PATTERN = re.compile(
     r'"(?P<file>[^"]+?):\s*\((?P<line>\d+),(?P<col>\d+)\)(?:-\(\d+,\d+\))?"\s*$'
 )
 _PX_CODE_PATTERN = re.compile(r"^(PX\d{4})\b")
+# Serilog's default console template: "[HH:mm:ss LVL] message".
+_RUNNER_LOG_PATTERN = re.compile(r"^\[\d{2}:\d{2}:\d{2} (?:WRN|ERR|FTL)\] (?P<message>.+)$")
+# The runner logs its result summary at ERR level whenever diagnostics exist
+# ("<Project> - Errors Count: 90", "... has failed the validation."); those
+# restate total_diagnostics and are not load problems.
+_ROUTINE_RUNNER_MESSAGE = re.compile(r"Errors Count: \d+$|^The validation has been finished\. ")
+_MAX_WARNINGS = 5
+_MAX_WARNING_CHARS = 300
 
 DEFAULT_MAX_DIAGNOSTICS = 200
+DEFAULT_MAX_PER_GROUP = 10
 
 
 class Diagnostic(BaseModel):
@@ -56,26 +66,60 @@ class ParsedReport(BaseModel):
     code_source: str
     total_diagnostics: int
     diagnostics: list[Diagnostic]
+    warnings: list[str] = Field(default_factory=list)
 
 
 class DiagnosticGroup(BaseModel):
     code: str
     message: str | None = None
     locations: list[str]
+    more: int = 0
 
 
 class AnalysisResult(BaseModel):
     """Compact, model-facing shape. ``locations`` are ``path:line:col`` with
     ``path`` relative to the analyzed project/solution directory.
-    ``counts_by_code`` is always complete; ``groups`` is truncated to
-    ``max_diagnostics`` locations in total, in which case ``truncated`` is set.
+    ``counts_by_code`` covers every diagnostic in scope; each group lists at
+    most ``max_per_group`` locations (``more`` counts the rest) and all groups
+    together at most ``max_diagnostics``, in which case ``truncated`` is set.
+    ``outside_filter`` counts diagnostics dropped by a ``files`` filter.
+
+    Serialize with :func:`to_json`: fields at their defaults are left out.
     """
 
     code_source: str
+    status: Literal["clean", "issues"]
     total_diagnostics: int
-    counts_by_code: dict[str, int]
-    groups: list[DiagnosticGroup]
+    counts_by_code: dict[str, int] = Field(default_factory=dict)
+    groups: list[DiagnosticGroup] = Field(default_factory=list)
     truncated: bool = False
+    outside_filter: int = 0
+    warnings: list[str] = Field(default_factory=list)
+
+
+def to_json(result: BaseModel) -> str:
+    """Compact JSON for the model: no indentation, defaults omitted."""
+    return result.model_dump_json(exclude_defaults=True)
+
+
+def runner_warnings(output: str) -> list[str]:
+    """The runner's WRN/ERR/FTL log lines (e.g. MSBuild workspace load
+    failures), deduplicated and capped so a noisy load can't flood the result."""
+    out: list[str] = []
+    for raw in output.splitlines():
+        match = _RUNNER_LOG_PATTERN.match(raw.strip())
+        if not match:
+            continue
+        message = match.group("message").strip()
+        if _ROUTINE_RUNNER_MESSAGE.search(message):
+            continue
+        if len(message) > _MAX_WARNING_CHARS:
+            message = message[: _MAX_WARNING_CHARS - 1] + "…"
+        if message not in out:
+            out.append(message)
+    if len(out) > _MAX_WARNINGS:
+        out = out[:_MAX_WARNINGS] + [f"(+{len(out) - _MAX_WARNINGS} more runner warnings)"]
+    return out
 
 
 def _parse_line_string(text: str, inherited_code: str | None) -> Diagnostic | None:
@@ -196,15 +240,42 @@ def _location(d: Diagnostic, base_dir: Path | None) -> str:
     return f"{path}:{d.line}:{d.column}"
 
 
+def _matches(rel_path: str, pattern: str) -> bool:
+    """Case-insensitive glob match; a pattern without wildcards also matches
+    every file under it when it names a directory."""
+    path = rel_path.lower()
+    pat = pattern.lower().rstrip("/")
+    if fnmatch.fnmatchcase(path, pat):
+        return True
+    return not any(c in pat for c in "*?[") and path.startswith(pat + "/")
+
+
+def filter_by_files(
+    diagnostics: list[Diagnostic], files: list[str], base_dir: Path | None
+) -> tuple[list[Diagnostic], int]:
+    """Keep diagnostics whose file matches one of ``files`` (paths or globs,
+    relative to ``base_dir`` or absolute). Returns ``(kept, dropped_count)``."""
+    patterns = [_relative_path(f, base_dir) for f in files]
+    kept = [d for d in diagnostics if d.file and any(_matches(_relative_path(d.file, base_dir), p) for p in patterns)]
+    return kept, len(diagnostics) - len(kept)
+
+
 def summarize(
     diagnostics: list[Diagnostic],
     *,
     code_source: str,
     base_dir: Path | None,
-    total_diagnostics: int | None = None,
     max_diagnostics: int = DEFAULT_MAX_DIAGNOSTICS,
+    max_per_group: int = DEFAULT_MAX_PER_GROUP,
+    outside_filter: int = 0,
+    warnings: list[str] | None = None,
 ) -> AnalysisResult:
-    """Fold flat diagnostics into the compact :class:`AnalysisResult`."""
+    """Fold flat diagnostics into the compact :class:`AnalysisResult`.
+
+    Every group is listed (largest first) until ``max_diagnostics`` locations
+    are used up, each capped at ``max_per_group`` so one noisy code can't hide
+    the rest.
+    """
     counts: dict[str, int] = {}
     groups: dict[tuple[str, str | None], list[str]] = {}
     for d in diagnostics:
@@ -214,21 +285,25 @@ def summarize(
     ordered = sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0][0]))
     out: list[DiagnosticGroup] = []
     budget = max(max_diagnostics, 0)
+    per_group = max(max_per_group, 1)
     truncated = False
     for (code, message), locations in ordered:
         if budget <= 0:
             truncated = True
             break
-        if len(locations) > budget:
-            locations = locations[:budget]
+        shown = locations[: min(per_group, budget)]
+        if len(shown) < len(locations):
             truncated = True
-        budget -= len(locations)
-        out.append(DiagnosticGroup(code=code, message=message, locations=locations))
+        budget -= len(shown)
+        out.append(DiagnosticGroup(code=code, message=message, locations=shown, more=len(locations) - len(shown)))
 
     return AnalysisResult(
         code_source=code_source,
-        total_diagnostics=len(diagnostics) if total_diagnostics is None else total_diagnostics,
+        status="issues" if diagnostics else "clean",
+        total_diagnostics=len(diagnostics),
         counts_by_code=dict(sorted(counts.items())),
         groups=out,
         truncated=truncated,
+        outside_filter=outside_filter,
+        warnings=warnings or [],
     )

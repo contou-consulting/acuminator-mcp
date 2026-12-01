@@ -98,44 +98,74 @@ async def test_temp_dir_is_removed(monkeypatch: pytest.MonkeyPatch, project: Pat
     assert not fake.output_json.parent.exists()
 
 
-async def test_analyze_project_returns_summary_relative_to_project(
+async def test_run_collects_runner_warnings(monkeypatch: pytest.MonkeyPatch, project: Path) -> None:
+    output = "[10:00:01 WRN] Found project reference without a matching metadata reference\n[10:00:02 INF] ignored"
+    monkeypatch.setattr(analysis, "run_analysis", _FakeRunner(_report_json(r"D:\src"), output=output))
+
+    parsed = await analysis.run(project)
+
+    assert parsed.warnings == ["Found project reference without a matching metadata reference"]
+
+
+async def test_analyze_project_returns_compact_json_relative_to_project(
     monkeypatch: pytest.MonkeyPatch, project: Path
 ) -> None:
     fake = _FakeRunner(_report_json(str(project.parent)))
     monkeypatch.setattr(analysis, "run_analysis", fake)
 
-    result = await server.analyze_project(str(project), disable_suppression=True)
+    text = await server.analyze_project(str(project), disable_suppression=True)
 
     assert fake.options == AnalysisOptions(disable_suppression=True)
-    assert result.code_source == str(project)
-    assert result.total_diagnostics == 3
-    assert result.counts_by_code == {"PX1014": 1, "PX1075": 2}
-    assert [(g.code, g.locations) for g in result.groups] == [
-        ("PX1075", ["Graph.cs:69:23", "Graph.cs:91:9"]),
-        ("PX1014", ["Dac.cs:12:5"]),
-    ]
-    assert result.truncated is False
+    assert "\n" not in text
+    assert json.loads(text) == {
+        "code_source": "Proj.csproj",
+        "status": "issues",
+        "total_diagnostics": 3,
+        "counts_by_code": {"PX1014": 1, "PX1075": 2},
+        "groups": [
+            {
+                "code": "PX1075",
+                "message": "Event handlers should be protected virtual",
+                "locations": ["Graph.cs:69:23", "Graph.cs:91:9"],
+            },
+            {"code": "PX1014", "message": "DAC should have a primary key", "locations": ["Dac.cs:12:5"]},
+        ],
+    }
 
 
-async def test_analyze_project_turns_its_params_into_options(
-    monkeypatch: pytest.MonkeyPatch, project: Path
-) -> None:
+async def test_analyze_project_files_filter(monkeypatch: pytest.MonkeyPatch, project: Path) -> None:
+    monkeypatch.setattr(analysis, "run_analysis", _FakeRunner(_report_json(str(project.parent))))
+
+    result = json.loads(await server.analyze_project(str(project), files=["Dac.cs"]))
+
+    assert result["counts_by_code"] == {"PX1014": 1}
+    assert result["outside_filter"] == 2
+
+
+async def test_clean_run_is_explicit(monkeypatch: pytest.MonkeyPatch, project: Path) -> None:
+    empty = json.dumps({"codeSourceName": "Proj.csproj", "totalDiagnosticsCount": 0, "projectReports": []})
+    monkeypatch.setattr(analysis, "run_analysis", _FakeRunner(empty, output=""))
+
+    result = json.loads(await server.analyze_project(str(project)))
+
+    assert result == {"code_source": "Proj.csproj", "status": "clean", "total_diagnostics": 0}
+
+
+async def test_switches_and_env_paths_become_options(monkeypatch: pytest.MonkeyPatch, project: Path) -> None:
     banned = project.parent / "banned.txt"
     allowed = project.parent / "allowed.txt"
     banned.write_text("", encoding="utf-8")
     allowed.write_text("", encoding="utf-8")
+    monkeypatch.setenv("ACUMINATOR_MCP_BANNED_APIS", str(banned))
+    monkeypatch.setenv("ACUMINATOR_MCP_ALLOWED_APIS", str(allowed))
     fake = _FakeRunner(_report_json(str(project.parent)))
     monkeypatch.setattr(analysis, "run_analysis", fake)
 
     await server.analyze_project(
         str(project),
         isv_mode=True,
-        enable_px1007=True,
-        disable_px1099=True,
-        enable_info_diagnostics=True,
         disable_suppression=True,
-        banned_apis_path=str(banned),
-        allowed_apis_path=str(allowed),
+        switches=["enable_px1007", "disable_px1099", "info_diagnostics"],
     )
 
     assert fake.options == AnalysisOptions(
@@ -147,3 +177,27 @@ async def test_analyze_project_turns_its_params_into_options(
         banned_apis_path=banned,
         allowed_apis_path=allowed,
     )
+
+
+async def test_missing_env_api_file_is_an_error(monkeypatch: pytest.MonkeyPatch, project: Path) -> None:
+    monkeypatch.setenv("ACUMINATOR_MCP_BANNED_APIS", str(project.parent / "nope.txt"))
+    monkeypatch.setattr(analysis, "run_analysis", _FakeRunner(_report_json(str(project.parent))))
+
+    with pytest.raises(FileNotFoundError, match="ACUMINATOR_MCP_BANNED_APIS"):
+        await server.analyze_project(str(project))
+
+
+async def test_generate_suppressions_returns_counts_only_by_default(
+    monkeypatch: pytest.MonkeyPatch, project: Path
+) -> None:
+    project.write_text("<Project>\n</Project>\n", encoding="utf-8")
+    fake = _FakeRunner(_report_json(str(project.parent)))
+    monkeypatch.setattr(analysis, "run_analysis", fake)
+
+    result = json.loads(await server.generate_suppressions(str(project)))
+
+    assert fake.options is not None and fake.options.work_mode == "report-and-generate"
+    assert "groups" not in result
+    assert result["counts_by_code"] == {"PX1014": 1, "PX1075": 2}
+    assert result["suppression_files"] == [str(project.with_suffix(".acuminator"))]
+    assert result["project_files_modified"] == [str(project)]

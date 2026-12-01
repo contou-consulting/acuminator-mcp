@@ -2,7 +2,8 @@
 
 :func:`run` owns the temp directory the report is written to and the error
 raised when the runner produces no report. It returns the raw
-:class:`ParsedReport`; callers filter and summarize it themselves.
+:class:`ParsedReport`, with the runner's WRN/ERR log lines in ``warnings``;
+callers filter and summarize it themselves.
 
 The runner invocation goes through the module attribute :data:`run_analysis`
 (``runner.run_analysis`` in production). Tests monkeypatch it with a fake that
@@ -15,7 +16,7 @@ import tempfile
 from pathlib import Path
 
 from acuminator_mcp import runner
-from acuminator_mcp.report import ParsedReport, parse_report_file
+from acuminator_mcp.report import ParsedReport, parse_report_file, runner_warnings
 from acuminator_mcp.runner import AnalysisOptions
 
 run_analysis = runner.run_analysis
@@ -32,4 +33,6 @@ async def run(code_source: Path, options: AnalysisOptions | None = None) -> Pars
         _, output = await run_analysis(code_source, output_json=report_path, options=options)
         if not report_path.exists():
             raise AnalysisError(f"Acuminator did not produce a JSON report. Runner output:\n{output}")
-        return parse_report_file(report_path)
+        parsed = parse_report_file(report_path)
+    parsed.warnings = runner_warnings(output)
+    return parsed

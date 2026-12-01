@@ -219,4 +219,5 @@ async def analyze_snippet(
         code_source=f"snippet (ref: {ref_project})",
         base_dir=None,
         max_diagnostics=max_diagnostics,
+        warnings=full.warnings,
     )
