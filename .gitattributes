@@ -1,3 +1,6 @@
+# Normalize line endings: text files are stored with LF in the repository.
+* text=auto
+
 # Hook scripts run under sh; a CRLF checkout (core.autocrlf=true on Windows)
 # would break them with "\r: command not found".
 *.sh text eol=lf
